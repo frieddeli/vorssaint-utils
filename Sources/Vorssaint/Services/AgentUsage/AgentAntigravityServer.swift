@@ -4,9 +4,11 @@
 import Darwin
 import Foundation
 
-/// Reads Antigravity's account-wide quota pools through its own CLI (`agy`).
-/// Antigravity handles authentication itself; no prompt reaches a model and
-/// nothing besides the parsed window usage and renewal time is retained.
+/// Reads Antigravity's account-wide quota pools through its own CLI (`agy`),
+/// preferring `agy usage --json` and falling back to `agy -p /usage` on older
+/// releases without the subcommand. Antigravity handles authentication itself;
+/// no prompt reaches a model and nothing besides the parsed window usage and
+/// renewal time is retained.
 enum AgentAntigravityServer {
     enum Failure: Error, Equatable {
         case missing, needsSignIn, outdated, unreachable
@@ -93,9 +95,15 @@ enum AgentAntigravityServer {
     }
 
     static func environment(_ base: [String: String], executable: URL, home: URL) -> [String: String] {
-        // Strip inherited account/API overrides if Vorssaint was launched from a shell or another agent.
-        let filtered = base.filter { !$0.key.hasPrefix("AGY_") && !$0.key.hasPrefix("GEMINI_") }
+        // Strip inherited account/API/harness overrides if Vorssaint was launched from a shell or another agent.
+        let filtered = base.filter {
+            !$0.key.hasPrefix("AGY_")
+                && !$0.key.hasPrefix("ANTIGRAVITY_")
+                && !$0.key.hasPrefix("GEMINI_")
+        }
         var env = AgentCodexServer.environment(for: executable, searchPath: nil, base: filtered)
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        env["NO_COLOR"] = "1"
         env["PATH"] = AgentClaudeServer.searchPath(after: env["PATH"] ?? "", home: home)
         return env
     }
@@ -120,9 +128,9 @@ enum AgentAntigravityServer {
 
     static func limits(_ json: [String: Any], observed: Date) -> AgentLimits? {
         if let status = json["status"] as? String, status.uppercased() != "SUCCESS" { return nil }
-        guard let command = json["command"] as? [String: Any],
-              let data = command["data"] as? [String: Any],
-              let groups = data["groups"] as? [[String: Any]] else { return nil }
+        guard let groups = ((json["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]]
+                ?? (json["data"] as? [String: Any])?["groups"] as? [[String: Any]]
+                ?? json["groups"] as? [[String: Any]] else { return nil }
 
         var primary: [AgentLimitWindow] = []
         var scoped: [AgentLimitWindow] = []
@@ -246,6 +254,19 @@ enum AgentAntigravityServer {
         return nil
     }
 
+    private static func isUnsupportedUsageSubcommand(_ output: Data, status: Int32) -> Bool {
+        guard status != 0 else { return false }
+        let message: String
+        if let json = decodeObject(output) {
+            message = errorText(from: json) ?? (String(data: output, encoding: .utf8) ?? "")
+        } else {
+            message = String(data: output, encoding: .utf8) ?? ""
+        }
+        let lower = message.lowercased()
+        return lower.contains("unknown command") || lower.contains("unknown option")
+            || lower.contains("unknown flag") || lower.contains("flag provided but not defined")
+    }
+
     private static func classifyFailure(message: String) -> Failure {
         let lower = message.lowercased()
         let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -257,14 +278,22 @@ enum AgentAntigravityServer {
             return .needsSignIn
         }
         if lower.contains("unknown command") || lower.contains("unknown option")
+            || lower.contains("unknown flag") || lower.contains("flag provided but not defined")
             || lower.contains("unrecognized") || lower.contains("unsupported") {
             return .outdated
         }
         return .unreachable
     }
 
-    /// Caches `--version` capability checks per resolved binary fingerprint so
-    /// repeated `/usage` polls avoid spawning a second process for an unchanged CLI.
+    /// Which quota command form the installed `agy` binary supports.
+    enum CommandMode: Equatable {
+        case usageSubcommand
+        case printSlashUsage
+        case unsupported
+    }
+
+    /// Caches `agy` command/version capability checks per resolved binary
+    /// fingerprint so repeated polls avoid extra subprocesses for an unchanged CLI.
     final class VersionCache {
         private struct Fingerprint: Equatable {
             let path: String
@@ -275,16 +304,25 @@ enum AgentAntigravityServer {
         }
 
         private let lock = NSLock()
-        private var cached: (fingerprint: Fingerprint, supported: Bool)?
+        private var cached: (fingerprint: Fingerprint, mode: CommandMode)?
+
+        func mode(for executable: URL) -> CommandMode? {
+            guard let fp = Self.fingerprint(executable) else { return nil }
+            return lock.withLock { cached?.fingerprint == fp ? cached?.mode : nil }
+        }
+
+        func record(_ mode: CommandMode, for executable: URL) {
+            guard let fp = Self.fingerprint(executable) else { return }
+            lock.withLock { cached = (fp, mode) }
+        }
 
         func supported(for executable: URL) -> Bool? {
-            guard let fp = Self.fingerprint(executable) else { return nil }
-            return lock.withLock { cached?.fingerprint == fp ? cached?.supported : nil }
+            guard let mode = mode(for: executable) else { return nil }
+            return mode != .unsupported
         }
 
         func record(_ supported: Bool, for executable: URL) {
-            guard let fp = Self.fingerprint(executable) else { return }
-            lock.withLock { cached = (fp, supported) }
+            record(supported ? .printSlashUsage : .unsupported, for: executable)
         }
 
         func clear() {
@@ -328,28 +366,79 @@ enum AgentAntigravityServer {
                  versionCache: VersionCache? = nil,
                  now: @escaping () -> Date = Date.init) -> Result<AgentLimits, Failure> {
             guard !isCancelled else { return .failure(.unreachable) }
+            // Track monotonic budget independently from `now()`, which tests fix for `observed:`.
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            func remainingTimeout() -> TimeInterval? {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                return remaining > 0 ? remaining : nil
+            }
+
             let env = AgentAntigravityServer.environment(environment ?? ProcessInfo.processInfo.environment,
                                                          executable: executable, home: home)
-            if let cachedSupported = versionCache?.supported(for: executable) {
-                guard cachedSupported else { return .failure(.outdated) }
-            } else {
-                guard let version = exec(executable.path, ["--version"], timeout: versionTimeout,
+            let cachedMode = versionCache?.mode(for: executable)
+            if cachedMode == .unsupported {
+                return .failure(.outdated)
+            }
+
+            var fellBackFromUsageSubcommand = false
+            if cachedMode == nil || cachedMode == .usageSubcommand {
+                guard let remaining = remainingTimeout(),
+                      let usage = exec(executable.path, ["usage", "--json"],
+                                       timeout: remaining,
+                                       maxOutputBytes: AgentAntigravityServer.maxOutputBytes,
+                                       environment: env),
+                      !isCancelled, !usage.timedOut else { return .failure(.unreachable) }
+                let parsed = AgentAntigravityServer.parseUsageResult(usage.output, status: usage.status, observed: now())
+                switch parsed {
+                case .success:
+                    versionCache?.record(.usageSubcommand, for: executable)
+                    return parsed
+                case .failure(.needsSignIn):
+                    // Fast-fail on signed-out `agy usage --json` instead of hanging on `-p /usage` OAuth.
+                    versionCache?.record(.usageSubcommand, for: executable)
+                    return parsed
+                case .failure(.unreachable), .failure(.missing):
+                    return parsed
+                case .failure(.outdated):
+                    // Only fall back on explicit CLI syntax errors, not transient server strings like "unsupported TLS".
+                    guard cachedMode == nil,
+                          AgentAntigravityServer.isUnsupportedUsageSubcommand(usage.output, status: usage.status)
+                    else {
+                        return cachedMode == .usageSubcommand ? parsed : .failure(.unreachable)
+                    }
+                    fellBackFromUsageSubcommand = true
+                }
+            }
+
+            if cachedMode != .printSlashUsage {
+                guard let remaining = remainingTimeout(),
+                      let version = exec(executable.path, ["--version"],
+                                         timeout: min(versionTimeout, remaining),
                                          maxOutputBytes: 4096, environment: env),
                       !isCancelled else { return .failure(.unreachable) }
                 guard !version.timedOut, version.status == 0 else { return .failure(.unreachable) }
-                let supported = AgentAntigravityServer.supportsUsageCommand(version.output)
-                versionCache?.record(supported, for: executable)
-                guard supported else { return .failure(.outdated) }
+                guard AgentAntigravityServer.supportsUsageCommand(version.output) else {
+                    versionCache?.record(.unsupported, for: executable)
+                    return .failure(.outdated)
+                }
+                if !fellBackFromUsageSubcommand {
+                    versionCache?.record(.printSlashUsage, for: executable)
+                }
             }
 
-            guard let result = exec(executable.path,
+            guard let remaining = remainingTimeout(),
+                  let result = exec(executable.path,
                                     ["-p", "/usage", "--output-format", "json",
                                      "--print-timeout", AgentAntigravityServer.printTimeout],
-                                    timeout: timeout,
+                                    timeout: remaining,
                                     maxOutputBytes: AgentAntigravityServer.maxOutputBytes,
                                     environment: env),
                   !isCancelled, !result.timedOut else { return .failure(.unreachable) }
-            return AgentAntigravityServer.parseUsageResult(result.output, status: result.status, observed: now())
+            let parsed = AgentAntigravityServer.parseUsageResult(result.output, status: result.status, observed: now())
+            if fellBackFromUsageSubcommand, parsed != .failure(.outdated) {
+                versionCache?.record(.printSlashUsage, for: executable)
+            }
+            return parsed
         }
 
         private func exec(_ path: String, _ arguments: [String], timeout: TimeInterval,

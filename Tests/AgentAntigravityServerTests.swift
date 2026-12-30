@@ -295,6 +295,36 @@ enum AgentAntigravityServerTests {
         let parsed = AgentAntigravityServer.parseUsageResult(Data(noisy.utf8), status: 0, observed: now)
         suite.expect((try? parsed.get().windows.map(\.id)) == ["antigravity.gemini-5h"],
                      "log lines with braces before the JSON result do not hide the usage reading")
+
+        let topLevelGroups: [String: Any] = [
+            "groups": [[
+                "name": "Gemini Models",
+                "buckets": [[
+                    "id": "gemini-5h", "window": "5h",
+                    "remaining_fraction": 0.6, "reset_time": "2026-11-15T11:46:12Z"
+                ]]
+            ]]
+        ]
+        suite.expectClose(AgentAntigravityServer.limits(topLevelGroups, observed: now)?.windows.first?.usedPercent ?? -1,
+                          40.0, "top-level groups payload parses into Antigravity limits", tol: 0.0001)
+
+        let dataGroups: [String: Any] = [
+            "status": "SUCCESS",
+            "data": ["groups": [[
+                "name": "Gemini Models",
+                "buckets": [[
+                    "id": "gemini-weekly", "window": "weekly",
+                    "remaining_fraction": 0.9, "reset_time": "2026-11-21T06:26:21Z"
+                ]]
+            ]]]
+        ]
+        suite.expectClose(AgentAntigravityServer.limits(dataGroups, observed: now)?.windows.first?.usedPercent ?? -1,
+                          10.0, "data.groups payload parses into Antigravity limits", tol: 0.0001)
+
+        suite.expect(AgentAntigravityServer.parseUsageResult(Data("Error: unknown flag: --json".utf8), status: 1, observed: now) == .failure(.outdated)
+                        && AgentAntigravityServer.parseUsageResult(Data("flag provided but not defined: -json".utf8), status: 2, observed: now) == .failure(.outdated)
+                        && AgentAntigravityServer.parseUsageResult(Data("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.".utf8), status: 1, observed: now) == .failure(.needsSignIn),
+                     "unknown flag messages classify as outdated and agy usage sign-in message classifies as needsSignIn")
     }
 
     private static func checks(_ suite: TestSuite) {
@@ -376,6 +406,10 @@ enum AgentAntigravityServerTests {
             let tool = folder.appending(path: "agy")
             let script = """
             #!/bin/sh
+            if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+              echo 'Error: unknown command "usage" for "agy"' >&2
+              exit 1
+            fi
             if [ "$1" = "--version" ]; then
               if [ "$FAKE_MODE" = "old" ]; then
                 echo "1.1.10"
@@ -457,6 +491,10 @@ enum AgentAntigravityServerTests {
             let cachedTool = folder.appending(path: "agy-cached")
             let cachedScript = """
             #!/bin/sh
+            if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+              echo 'Error: unknown command "usage" for "agy"' >&2
+              exit 1
+            fi
             if [ "$1" = "--version" ]; then
               echo x >> "\(versionCountFile.path)"
               echo "1.5.31"
@@ -490,6 +528,147 @@ enum AgentAntigravityServerTests {
                             && (try? thirdCached.get().windows.count) == 1
                             && countBeforeUpdate == 1 && countAfterUpdate == 2,
                          "VersionCache avoids re-spawning --version until the agy binary changes")
+
+            // Modern agy 1.6.x fast path: `usage --json` succeeds without invoking `--version` or `-p /usage`.
+            let callLog = folder.appending(path: "calls.log")
+            let modernTool = folder.appending(path: "agy-modern")
+            let modernScript = """
+            #!/bin/sh
+            echo "$1 $2" >> "\(callLog.path)"
+            if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+              case "$FAKE_MODE" in
+                ok)
+                  echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'
+                  exit 0
+                  ;;
+                signedOut)
+                  echo "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in." >&2
+                  exit 1
+                  ;;
+                unreachable)
+                  echo "network timeout" >&2
+                  exit 1
+                  ;;
+                transientUnsupported)
+                  echo "unsupported TLS version" >&2
+                  exit 1
+                  ;;
+                unknownFlag)
+                  echo "Error: unknown flag: --json" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+            if [ "$1" = "--version" ]; then
+              if [ "$FAKE_MODE" = "unknownFlag" ]; then
+                echo "1.0.9"
+              else
+                echo "1.5.30"
+              fi
+              exit 0
+            fi
+            echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'
+            exit 0
+            """
+            try Data(modernScript.utf8).write(to: modernTool)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: modernTool.path)
+
+            func runModern(_ mode: String, cache: AgentAntigravityServer.VersionCache? = nil,
+                           now: @escaping () -> Date = Date.init)
+                -> Result<AgentLimits, AgentAntigravityServer.Failure>
+            {
+                AgentAntigravityServer.Request().run(
+                    modernTool, home: folder,
+                    environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path, "FAKE_MODE": mode],
+                    timeout: 2, versionCache: cache, now: now
+                )
+            }
+
+            let modernCache = AgentAntigravityServer.VersionCache()
+            let fixedClock = AgentTimestamp.parse("2026-11-15T10:00:00Z")!
+            let modernOK = runModern("ok", cache: modernCache, now: { fixedClock })
+            let callsAfterOK = (try? String(contentsOf: callLog, encoding: .utf8)) ?? ""
+            suite.expect((try? modernOK.get().windows.first?.usedPercent) == 25
+                            && (try? modernOK.get().observedAt) == fixedClock
+                            && modernCache.mode(for: modernTool) == .usageSubcommand
+                            && modernCache.supported(for: modernTool) == true
+                            && callsAfterOK == "usage --json\n",
+                         "agy usage --json succeeds directly with injected now() without invoking --version or -p /usage")
+
+            try? FileManager.default.removeItem(at: callLog)
+            let signedOutCache = AgentAntigravityServer.VersionCache()
+            let modernSignedOut = runModern("signedOut", cache: signedOutCache)
+            let callsAfterSignedOut = (try? String(contentsOf: callLog, encoding: .utf8)) ?? ""
+            suite.expect(modernSignedOut == .failure(.needsSignIn)
+                            && signedOutCache.mode(for: modernTool) == .usageSubcommand
+                            && callsAfterSignedOut == "usage --json\n",
+                         "signed-out agy usage --json fails fast with .needsSignIn and never falls back to -p /usage")
+
+            try? FileManager.default.removeItem(at: callLog)
+            let unreachableCache = AgentAntigravityServer.VersionCache()
+            let modernUnreachable = runModern("unreachable", cache: unreachableCache)
+            let callsAfterUnreachable = (try? String(contentsOf: callLog, encoding: .utf8)) ?? ""
+            suite.expect(modernUnreachable == .failure(.unreachable)
+                            && unreachableCache.mode(for: modernTool) == nil
+                            && callsAfterUnreachable == "usage --json\n",
+                         "unreachable agy usage --json does not fall back to -p /usage or poison VersionCache")
+
+            try? FileManager.default.removeItem(at: callLog)
+            let transientCache = AgentAntigravityServer.VersionCache()
+            let transientResult = runModern("transientUnsupported", cache: transientCache)
+            let callsAfterTransient = (try? String(contentsOf: callLog, encoding: .utf8)) ?? ""
+            suite.expect(transientResult == .failure(.unreachable)
+                            && transientCache.mode(for: modernTool) == nil
+                            && callsAfterTransient == "usage --json\n",
+                         "transient unsupported error from agy usage --json does not fall back or poison VersionCache")
+
+            // Fallback path caches `.printSlashUsage` so subsequent calls go straight to `-p /usage`.
+            let legacyTool = folder.appending(path: "agy-legacy")
+            let legacyScript = """
+            #!/bin/sh
+            echo "$1 $2" >> "\(callLog.path)"
+            if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+              echo 'Error: unknown command "usage"' >&2
+              exit 1
+            fi
+            if [ "$1" = "--version" ]; then
+              echo "1.5.30"
+              exit 0
+            fi
+            echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'
+            """
+            try Data(legacyScript.utf8).write(to: legacyTool)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyTool.path)
+            try? FileManager.default.removeItem(at: callLog)
+            let legacyCache = AgentAntigravityServer.VersionCache()
+            let legacy1 = AgentAntigravityServer.Request().run(
+                legacyTool, home: folder,
+                environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path],
+                timeout: 2, versionCache: legacyCache
+            )
+            let legacy2 = AgentAntigravityServer.Request().run(
+                legacyTool, home: folder,
+                environment: ["PATH": "/usr/bin:/bin", "HOME": folder.path],
+                timeout: 2, versionCache: legacyCache
+            )
+            let legacyCalls = (try? String(contentsOf: callLog, encoding: .utf8)) ?? ""
+            suite.expect((try? legacy1.get().windows.first?.usedPercent) == 50
+                            && (try? legacy2.get().windows.first?.usedPercent) == 50
+                            && legacyCache.mode(for: legacyTool) == .printSlashUsage
+                            && legacyCalls == "usage --json\n--version \n-p /usage\n-p /usage\n",
+                         "legacy agy without usage subcommand falls back once via --version and caches .printSlashUsage")
+
+            try? FileManager.default.removeItem(at: callLog)
+            let outdatedCache = AgentAntigravityServer.VersionCache()
+            let outdated1 = runModern("unknownFlag", cache: outdatedCache)
+            let outdated2 = runModern("unknownFlag", cache: outdatedCache)
+            let outdatedCalls = (try? String(contentsOf: callLog, encoding: .utf8)) ?? ""
+            suite.expect(outdated1 == .failure(.outdated)
+                            && outdated2 == .failure(.outdated)
+                            && outdatedCache.mode(for: modernTool) == .unsupported
+                            && outdatedCache.supported(for: modernTool) == false
+                            && outdatedCalls == "usage --json\n--version \n",
+                         "outdated agy caches .unsupported and skips spawning on subsequent polls")
         } catch {
             suite.expect(false, "Antigravity CLI runner fixture: \(error)")
         }
@@ -529,11 +708,16 @@ enum AgentAntigravityServerTests {
                          "world-writable agy binaries are rejected")
 
             let env = AgentAntigravityServer.environment(
-                ["PATH": "/usr/bin", "AGY_ACCOUNT": "override", "GEMINI_API_KEY": "secret", "HTTPS_PROXY": "http://proxy"],
+                ["PATH": "/usr/bin", "AGY_ACCOUNT": "override", "ANTIGRAVITY_CSRF_TOKEN": "secret",
+                 "ANTIGRAVITY_LS_ADDRESS": "http://127.0.0.1:1234", "GEMINI_API_KEY": "secret",
+                 "HTTPS_PROXY": "http://proxy"],
                 executable: home.appending(path: ".local/bin/agy"), home: home
             )
-            suite.expect(env["AGY_ACCOUNT"] == nil && env["GEMINI_API_KEY"] == nil && env["HTTPS_PROXY"] == "http://proxy",
-                         "inherited AGY_* and GEMINI_* overrides are stripped while network settings remain")
+            suite.expect(env["AGY_ACCOUNT"] == nil && env["ANTIGRAVITY_CSRF_TOKEN"] == nil
+                            && env["ANTIGRAVITY_LS_ADDRESS"] == nil && env["GEMINI_API_KEY"] == nil
+                            && env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1" && env["NO_COLOR"] == "1"
+                            && env["HTTPS_PROXY"] == "http://proxy",
+                         "inherited AGY_*, ANTIGRAVITY_* and GEMINI_* overrides are stripped while network settings remain")
         } catch {
             suite.expect(false, "Antigravity discovery fixture: \(error)")
         }
